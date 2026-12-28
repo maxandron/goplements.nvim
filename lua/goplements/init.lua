@@ -20,10 +20,11 @@ M.config = {
 
 ---@alias goplements.Typedef { line: integer, character: integer, type: `interface` | `struct` }
 
---- Finds all structs and interfaces in the current buffer using Treesitter
+--- Finds all structs and interfaces in the buffer using Treesitter
 --- @param parser vim.treesitter.LanguageTree
+--- @param bufnr? integer The buffer number to parse
 --- @return goplements.Typedef[]
-M.find_types_ts = function(parser)
+M.find_types_ts = function(parser, bufnr)
   local query = vim.treesitter.query.parse(
     "go",
     [[
@@ -37,9 +38,10 @@ M.find_types_ts = function(parser)
   )
 
   local root = parser:parse()[1]:root()
+  local source = bufnr or (parser.source and parser:source()) or 0
 
   local nodes = {} --- @type goplements.Typedef[]
-  for id, node in query:iter_captures(root, 0) do
+  for id, node in query:iter_captures(root, source) do
     local type = query.captures[id]
     local line, character = node:range()
     table.insert(nodes, { line = line, character = character, type = type })
@@ -71,13 +73,14 @@ M.find_types_patterns = function(bufnr)
   return nodes
 end
 
---- Find all structs and interfaces in the current buffer
+--- Find all structs and interfaces in the buffer
 --- @param bufnr integer The buffer number to parse
 --- @return goplements.Typedef[]
 M.find_types = function(bufnr)
+  bufnr = bufnr or 0
   local ok, parser = pcall(vim.treesitter.get_parser, bufnr, "go")
-  if ok then
-    return M.find_types_ts(parser)
+  if ok and parser then
+    return M.find_types_ts(parser, bufnr)
   end
   return M.find_types_patterns(bufnr)
 end
@@ -86,7 +89,11 @@ end
 --- @param namespace integer The namespace to clear
 --- @param bufnr? integer The buffer number to clear the extmarks from, defaults to the current buffer
 local function clear(namespace, bufnr)
-  vim.api.nvim_buf_clear_namespace(bufnr or 0, namespace, 0, -1)
+  bufnr = bufnr or 0
+  if not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(bufnr, namespace, 0, -1)
 end
 
 --- Given the lines from a Go file - searches for the package name
@@ -152,11 +159,12 @@ end
 ---@param client vim.lsp.Client The LSP client
 ---@param params table
 ---@param callback function
-local function request_implementation(client, params, callback)
+---@param bufnr? integer
+local function request_implementation(client, params, callback, bufnr)
   if vim.fn.has("nvim-0.11") == 1 then
-    client:request("textDocument/implementation", params, callback)
+    client:request("textDocument/implementation", params, callback, bufnr)
   else
-    client.request("textDocument/implementation", params, callback)
+    client.request("textDocument/implementation", params, callback, bufnr)
   end
 end
 
@@ -166,9 +174,16 @@ end
 --- @param line integer The line number of the struct/interface
 --- @param character integer The character position of the struct/interface name
 --- @param publish_names fun(names: string[])
-M.get_implementation_names = function(fcache, client, line, character, publish_names)
+--- @param bufnr? integer The buffer number
+M.get_implementation_names = function(fcache, client, line, character, publish_names, bufnr)
+  bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
+  if not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
+
+  local changedtick = vim.api.nvim_buf_get_changedtick(bufnr)
   local params = {
-    textDocument = vim.lsp.util.make_text_document_params(),
+    textDocument = vim.lsp.util.make_text_document_params(bufnr),
     position = {
       line = line,
       character = character,
@@ -181,8 +196,16 @@ M.get_implementation_names = function(fcache, client, line, character, publish_n
       return
     end
 
+    if
+      not vim.api.nvim_buf_is_valid(bufnr)
+      or not vim.api.nvim_buf_is_loaded(bufnr)
+      or vim.api.nvim_buf_get_changedtick(bufnr) ~= changedtick
+    then
+      return
+    end
+
     M.implementation_callback(fcache, result, publish_names)
-  end)
+  end, bufnr)
 end
 
 --- Set the virtual text for the given line
@@ -192,6 +215,14 @@ end
 --- @param prefix string The prefix to display before the names
 --- @param names string[] The names to display
 M.set_virt_text = function(namespace, bufnr, line, prefix, names)
+  if not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
+
+  if line < 0 or line >= vim.api.nvim_buf_line_count(bufnr) then
+    return
+  end
+
   if #names > 0 then
     local impl_text = prefix .. table.concat(names, ", ")
     local opts = {
@@ -221,6 +252,11 @@ function M:annotate_structs_interfaces(namespace, bufnr)
     return
   end
 
+  bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
+  if not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
+
   local client = vim.lsp.get_clients({ name = "gopls" })[1]
   if not client then
     -- assume gopls client was not attached yet
@@ -237,7 +273,7 @@ function M:annotate_structs_interfaces(namespace, bufnr)
 
     M.get_implementation_names(fcache, client, node.line, node.character + 1, function(names)
       M.set_virt_text(namespace, bufnr, node.line, prefix, names)
-    end)
+    end, bufnr)
   end
 end
 
